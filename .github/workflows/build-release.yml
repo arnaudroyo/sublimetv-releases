@@ -130,7 +130,7 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew :app:testProfileUnitTest
+          ./gradlew :app:testDebugUnitTest
 
   android:
     runs-on: ubuntu-latest
