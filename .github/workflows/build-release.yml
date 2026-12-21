@@ -96,7 +96,9 @@ jobs:
           cache: true
           pub-cache-key: flutter-pub-:os:-:channel:-:version:-:arch:-${{ hashFiles('pubspec.yaml') }}
       - run: flutter pub get
-      - run: flutter analyze
+      # Infos do not block: Flutter 3.50 deprecates package:flutter/material.dart,
+      # reported on every file that imports it. Errors and warnings still do.
+      - run: flutter analyze --no-fatal-infos
       - run: flutter test
 
   # Split from `tests`, which stays on Windows like the dev machine: Gradle
