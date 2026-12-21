@@ -20,7 +20,9 @@
 # automatic signing creates cloud-managed distribution certificates),
 # PLAY_SERVICE_ACCOUNT_JSON (service account invited in Play Console with
 # release permissions on app.sublimetv), IPA_ARTIFACT_PASSPHRASE (random,
-# encrypts the IPA between the ios and appstore jobs), MSSTORE_TENANT_ID,
+# encrypts the IPA between the ios and appstore jobs),
+# MACOS_DEVELOPER_ID_P12_BASE64 and MACOS_DEVELOPER_ID_P12_PASSWORD (Developer
+# ID Application certificate, signs the Mac app), MSSTORE_TENANT_ID,
 # MSSTORE_SELLER_ID, MSSTORE_CLIENT_ID, MSSTORE_CLIENT_SECRET (Entra app with
 # the Developer role in Partner Center).
 
@@ -268,7 +270,7 @@ jobs:
 
   macos:
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: maxim-lobanov/setup-xcode@v1
         with:
@@ -302,15 +304,57 @@ jobs:
         run: macos/fetch_ffmpeg.sh
       - run: flutter pub get
       - run: flutter build macos --release
+      # A certificate, not the API key: Apple does not allow cloud signing with
+      # Developer ID through an API key.
+      - name: Import the Developer ID certificate
+        env:
+          P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_P12_PASSWORD }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          [[ -n "$P12_BASE64" && -n "$P12_PASSWORD" ]] || { echo "::error::Developer ID secrets are missing"; exit 1; }
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          pass="$(openssl rand -hex 24)"
+          echo "::add-mask::$pass"
+          printf '%s' "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security create-keychain -p "$pass" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$pass" "$keychain"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$keychain" -f pkcs12 -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          rm -f "$RUNNER_TEMP/developer-id.p12"
+          (umask 077; printf '%s\n' "$ASC_KEY_P8" > "$RUNNER_TEMP/asc.p8")
+      - name: Sign the app
+        timeout-minutes: 15
+        env:
+          MACOS_SIGN_KEYCHAIN: ${{ runner.temp }}/signing.keychain-db
+        run: macos/installer/sign_app.sh
       - name: Disk image
         timeout-minutes: 15
         run: macos/installer/build_dmg.sh
+      - name: Notarize the image
+        timeout-minutes: 65
+        env:
+          MACOS_SIGN_KEYCHAIN: ${{ runner.temp }}/signing.keychain-db
+          ASC_KEY_PATH: ${{ runner.temp }}/asc.p8
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: macos/installer/notarize_dmg.sh
+      - name: Remove the certificate and the key
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/asc.p8" "$RUNNER_TEMP/developer-id.p12"
       - name: Check the image
         run: |
           app=build/macos/Build/Products/Release/SublimeTV.app
           archs="$(lipo -archs "$app/Contents/MacOS/SublimeTV")"
           [[ "$archs" == *arm64* && "$archs" == *x86_64* ]] || { echo "::error::app is not universal ($archs)"; exit 1; }
           [[ -x "$app/Contents/MacOS/ffmpeg" ]] || { echo "::error::app has no embedded ffmpeg"; exit 1; }
+          "$app/Contents/MacOS/ffmpeg" -version > /dev/null || { echo "::error::embedded ffmpeg does not run"; exit 1; }
+          codesign -dvv "$app" 2>&1 | grep 'TeamIdentifier=DUFH3LL72L' > /dev/null || { echo "::error::app is not signed by the team"; exit 1; }
+          xcrun stapler validate dist/SublimeTV-macos-universal.dmg || { echo "::error::dmg is not notarized"; exit 1; }
           [[ "$(tail -c 512 dist/SublimeTV-macos-universal.dmg | head -c 4)" == "koly" ]] || { echo "::error::dmg has no UDIF trailer"; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
