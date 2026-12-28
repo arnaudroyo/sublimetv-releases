@@ -1,7 +1,7 @@
 # Builds every SublimeTV release binary from a lumiere commit and stages them:
 # the public assets in a DRAFT release of this repo, the AAB in a DRAFT Play
-# production release, the MSIX in a DRAFT Store submission, the IPA on App
-# Store Connect. Never publishes: publishing creates the tag, and the tag is
+# production release, the MSIX in a DRAFT Store submission, the iPhone and
+# Apple TV IPAs on App Store Connect. Never publishes: publishing creates the tag, and the tag is
 # what every non-store install announces as an update. Never rolls out on
 # Play, never submits to Microsoft or Apple.
 #
@@ -20,9 +20,10 @@
 # automatic signing creates cloud-managed distribution certificates),
 # PLAY_SERVICE_ACCOUNT_JSON (service account invited in Play Console with
 # release permissions on app.sublimetv), IPA_ARTIFACT_PASSPHRASE (random,
-# encrypts the IPA between the ios and appstore jobs),
+# encrypts the IPAs between the build and upload jobs),
 # MACOS_DEVELOPER_ID_P12_BASE64 and MACOS_DEVELOPER_ID_P12_PASSWORD (Developer
-# ID Application certificate, signs the Mac app), MSSTORE_TENANT_ID,
+# ID Application certificate, signs the Mac app and the Apple TV engine),
+# MSSTORE_TENANT_ID,
 # MSSTORE_SELLER_ID, MSSTORE_CLIENT_ID, MSSTORE_CLIENT_SECRET (Entra app with
 # the Developer role in Partner Center).
 
@@ -58,6 +59,10 @@ env:
   # SHA-256 of the Play upload certificate. A build without the keystore
   # silently falls back to the debug key, which cannot update existing installs.
   UPLOAD_CERT_SHA256: 9670da24b81ebc1add2d742d6c8698a32672fb8b3f983c7b349bcb6cdadf597c
+  # flutter-tvos v3.50.4-tvos.1.14.0. Pinned by commit: this third-party tool
+  # runs next to the signing secrets. It brings its own Flutter SDK, so keep
+  # its version close to FLUTTER_VERSION.
+  FLUTTER_TVOS_REF: e985633c63380f6db5794ed18d231449c8d97791
   # Caches hold downloads only (SDK, pub, Gradle, CocoaPods), never build
   # outputs: a reused build/ could ship stale Dart code. The default pub key
   # hashes pubspec.lock, which is not versioned, so it would never refresh:
@@ -564,6 +569,119 @@ jobs:
         if: always()
         run: rm -rf "$HOME/.appstoreconnect" "$RUNNER_TEMP/ipa" "$RUNNER_TEMP/payload" "$RUNNER_TEMP/Runner.xcarchive"
 
+  # Apple TV. Nothing waits for this job but its own upload: when no Mac runner
+  # is free, the package can still be built on a Mac with the same script.
+  tvos:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+    steps:
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          # Same pin as the ios job, for the same reason.
+          xcode-version: '27.0'
+      - name: Refuse a beta Xcode
+        run: |
+          dev="$(xcode-select -p)"
+          xcodebuild -version
+          [[ "$dev" != *[Bb]eta* ]] || { echo "::error::beta Xcode selected: $dev"; exit 1; }
+      - name: Install the tvOS platform if the image lacks it
+        run: |
+          runtimes="$(xcrun simctl list runtimes)"
+          echo "$runtimes"
+          grep -q tvOS <<<"$runtimes" || xcodebuild -downloadPlatform tvOS
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.LUMIERE_REPO }}
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.LUMIERE_DEPLOY_KEY }}
+      - name: Install flutter-tvos
+        run: |
+          dir="$RUNNER_TEMP/flutter-tvos"
+          git init -q "$dir"
+          git -C "$dir" fetch -q --depth 1 https://github.com/fluttertv/flutter-tvos.git "$FLUTTER_TVOS_REF"
+          git -C "$dir" checkout -q FETCH_HEAD
+          "$dir/bin/flutter-tvos" precache
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/CocoaPods
+            build/tvos-mpv/zips
+          key: tvos-${{ hashFiles('tvos/Podfile.lock', 'tool/tvos/build_mpv_xcframework.sh') }}
+      # Apple rejects an app whose Flutter engine was unsigned before it was
+      # embedded (ITMS-91065), and only says so at review. flutter-tvos signs
+      # it with a local certificate; the API key cannot do that, and Developer
+      # ID is the certificate flutter.dev signs its own engine with.
+      - name: Import the engine signing certificate and write the secrets
+        env:
+          DOTENV: ${{ secrets.DOTENV }}
+          P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_P12_PASSWORD }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          [[ -n "$P12_BASE64" && -n "$P12_PASSWORD" ]] || { echo "::error::Developer ID secrets are missing"; exit 1; }
+          printf '%s\n' "$DOTENV" > .env
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          pass="$(openssl rand -hex 24)"
+          echo "::add-mask::$pass"
+          printf '%s' "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security create-keychain -p "$pass" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$pass" "$keychain"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$keychain" -f pkcs12 -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          rm -f "$RUNNER_TEMP/developer-id.p12"
+          identity="$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ && !seen++ {print $2}')"
+          [[ -n "$identity" ]] || { echo "::error::no valid Developer ID identity"; exit 1; }
+          echo "TVOS_ENGINE_SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
+          (umask 077; printf '%s\n' "$ASC_KEY_P8" > "$RUNNER_TEMP/asc.p8")
+      - name: Build the package
+        env:
+          FLUTTER_TVOS: ${{ runner.temp }}/flutter-tvos/bin/flutter-tvos
+          ASC_KEY_PATH: ${{ runner.temp }}/asc.p8
+        run: tool/tvos/build_release.sh
+      - name: Check the package
+        run: |
+          # flutter-tvos only warns when it cannot sign the engine.
+          signature="$(codesign -dvv tvos/Flutter/Flutter.framework 2>&1 || true)"
+          grep -q 'Authority=Developer ID Application' <<<"$signature" || { echo "::error::the Flutter engine is not signed"; exit 1; }
+          build="$(grep -E '^version:' pubspec.yaml | sed -E 's/.*\+//' | tr -d '[:space:]')"
+          unzip -q build/tvos-release/SublimeTV.ipa -d "$RUNNER_TEMP/payload"
+          app="$(ls -d "$RUNNER_TEMP"/payload/Payload/*.app)"
+          plist="$app/Info.plist"
+          [[ "$(plutil -extract CFBundleShortVersionString raw "$plist")" == "$VERSION" ]] || { echo "::error::IPA version mismatch"; exit 1; }
+          [[ "$(plutil -extract CFBundleVersion raw "$plist")" == "$build" ]] || { echo "::error::IPA build number mismatch"; exit 1; }
+          [[ "$(plutil -extract CFBundleIdentifier raw "$plist")" == "app.sublimetv" ]] || { echo "::error::unexpected bundle id"; exit 1; }
+          [[ "$(plutil -extract DTPlatformName raw "$plist")" == "appletvos" ]] || { echo "::error::not an Apple TV package"; exit 1; }
+          codesign --verify --deep --strict "$app"
+          signature="$(codesign -dvv "$app" 2>&1)"
+          grep -q 'Authority=Apple Distribution' <<<"$signature" || { echo "::error::not signed for the App Store"; exit 1; }
+      - name: Encrypt the IPA
+        env:
+          IPA_PASSPHRASE: ${{ secrets.IPA_ARTIFACT_PASSPHRASE }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/sealed"
+          ipa=build/tvos-release/SublimeTV.ipa
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:IPA_PASSPHRASE \
+            -in "$ipa" -out "$RUNNER_TEMP/sealed/SublimeTV-tvos.ipa.enc"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:IPA_PASSPHRASE \
+            -in "$RUNNER_TEMP/sealed/SublimeTV-tvos.ipa.enc" | cmp - "$ipa"
+      - uses: actions/upload-artifact@v4
+        if: inputs.stage
+        with:
+          name: tvos-sealed
+          path: ${{ runner.temp }}/sealed/SublimeTV-tvos.ipa.enc
+          retention-days: 1
+          compression-level: 0
+      - name: Remove the secrets and the package
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          rm -rf "$RUNNER_TEMP/asc.p8" "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/payload" build/tvos-release
+
   # After `draft` like the other stores; `draft` itself does not wait for iOS,
   # so an Apple-side failure never blocks the site and the other stores. Never
   # submits for review.
@@ -593,6 +711,39 @@ jobs:
       - name: Upload to App Store Connect
         run: |
           xcrun altool --upload-app -t ios -f "$RUNNER_TEMP/SublimeTV.ipa" \
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+      - name: Remove the key and the IPA
+        if: always()
+        run: rm -rf "$HOME/.appstoreconnect" "$RUNNER_TEMP/SublimeTV.ipa"
+
+  # Same rules as `appstore`, kept apart so that neither platform blocks the
+  # other.
+  appstore-tvos:
+    needs: [draft, tvos]
+    if: inputs.stage
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tvos-sealed
+          path: ${{ runner.temp }}/sealed
+      - name: Decrypt the IPA and write the App Store Connect key
+        env:
+          IPA_PASSPHRASE: ${{ secrets.IPA_ARTIFACT_PASSPHRASE }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:IPA_PASSPHRASE \
+            -in "$RUNNER_TEMP/sealed/SublimeTV-tvos.ipa.enc" -out "$RUNNER_TEMP/SublimeTV.ipa"
+          # altool only looks for the key in this directory.
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          printf '%s\n' "$ASC_KEY_P8" > "$HOME/.appstoreconnect/private_keys/AuthKey_$ASC_KEY_ID.p8"
+      - name: Upload to App Store Connect
+        run: |
+          xcrun altool --upload-app -t appletvos -f "$RUNNER_TEMP/SublimeTV.ipa" \
             --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
       - name: Remove the key and the IPA
         if: always()
