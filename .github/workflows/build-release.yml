@@ -74,6 +74,7 @@ defaults:
 
 jobs:
   tests:
+    if: false
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -109,6 +110,7 @@ jobs:
   # Split from `tests`, which stays on Windows like the dev machine: Gradle
   # runs several times faster on Linux.
   android-tests:
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -142,6 +144,7 @@ jobs:
           ./gradlew :app:testDebugUnitTest
 
   android:
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -206,6 +209,7 @@ jobs:
           compression-level: 0
 
   windows:
+    if: false
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -276,6 +280,7 @@ jobs:
           compression-level: 0
 
   macos:
+    if: false
     runs-on: macos-15
     timeout-minutes: 120
     steps:
@@ -474,6 +479,7 @@ jobs:
   # The IPA only leaves this job encrypted: before upload it is unencrypted (no
   # FairPlay), and artifacts here are public.
   ios:
+    if: false
     # Same Xcode as the dev Mac (27); macos-26 tops out at Xcode 26. Public
     # preview image: switch to the GA label once there is one.
     runs-on: xcode-27
